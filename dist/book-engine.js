@@ -20,7 +20,7 @@
 (function (global) {
   "use strict";
 
-  var ENGINE_VERSION = "open-6";
+  var ENGINE_VERSION = "open-7";
   // Layout can differ between browser engines: cached pages are per family
   // (the server's Chromium shares Chrome's and Edge's).
   var FAMILY = (function () {
@@ -573,16 +573,39 @@
   }
 
   /**
-   * True when visible text runs below the page area (content Vivliostyle
-   * could not break, like a box that does not fragment): Prince would have
-   * pushed it to a new page; here it would be cut. Text clipped on purpose by
-   * an overflow-hidden ancestor, or under 2 px (running-head holders), is not counted.
+   * True when visible text runs below the page's content box (content
+   * Vivliostyle could not break, like a row or a flex box that does not
+   * fragment): Prince would have pushed it to a new page; here it runs into
+   * the bottom margin and onto the folio. Text clipped on purpose by an
+   * overflow-hidden ancestor, hidden text, or text under 2 px (running-head
+   * holders) is not counted.
+   *
+   * The content box: Vivliostyle draws [data-vivliostyle-page-area] the size
+   * of the whole page (margin: -m; border-width: m; transparent), m being the
+   * page's @page margins, so its border box is the trim and its content box
+   * (minus the computed bottom border and padding) is the usable area, the
+   * same rect as [data-vivliostyle-page-area-container]. Flowing text may sit
+   * up to OVERFLOW_TOLERANCE_MM below it: Cistell and Essencial pin their
+   * nutrition line 0.9 to 1.3 mm below the area on purpose. Until open-7 the
+   * limit was the trim: text in the bottom margin or on the folio passed.
+   *
+   * Text in an absolutely or fixed positioned box is placed by the theme (a
+   * QR and its caption in the margin, a folio drawn by a template, a
+   * full-page photo's credit): it is held to the trim, as before.
    */
+  var OVERFLOW_TOLERANCE_MM = 1.5;
   function overflowsArea(container) {
     var area = container.querySelector("[data-vivliostyle-page-area]");
     if (!area) return false;
-    var limit = area.getBoundingClientRect().bottom + 2;
     var doc = container.ownerDocument;
+    var win = doc.defaultView;
+    var box = area.getBoundingClientRect();
+    var acs = win.getComputedStyle(area);
+    // Computed lengths are CSS px; the rects are in the viewport's (scaled when the viewer zooms).
+    var scale = area.offsetHeight ? box.height / area.offsetHeight : 1;
+    var pageLimit = box.bottom + 2;
+    var inset = (parseFloat(acs.borderBottomWidth) || 0) + (parseFloat(acs.paddingBottom) || 0);
+    var limit = box.bottom - inset * scale + OVERFLOW_TOLERANCE_MM * PX_MM * scale;
     var walker = doc.createTreeWalker(area, NodeFilter.SHOW_TEXT);
     var node;
     var range = doc.createRange();
@@ -594,16 +617,20 @@
       range.selectNodeContents(node);
       var r = range.getBoundingClientRect();
       if (!r.height || r.bottom <= limit) continue;
-      var cs = doc.defaultView.getComputedStyle(el);
+      var cs = win.getComputedStyle(el);
       if (cs.visibility === "hidden" || parseFloat(cs.fontSize) < 2 || cs.display === "none") continue;
       var clipped = false;
+      var placed = false;
       for (var a = el; a && a !== area; a = a.parentElement) {
-        var as = doc.defaultView.getComputedStyle(a);
+        var as = win.getComputedStyle(a);
+        if (as.position === "absolute" || as.position === "fixed") placed = true;
         if (as.overflow !== "visible" || as.overflowY !== "visible") {
           if (a.getBoundingClientRect().bottom < r.top + 1) { clipped = true; break; }
         }
       }
-      if (!clipped) return true;
+      if (clipped) continue;
+      if (placed && r.bottom <= pageLimit) continue;
+      return true;
     }
     return false;
   }
@@ -892,7 +919,12 @@
                 var f = d.fits[i];
                 var last = f.last === true;
                 if (f.reject && !last) return attempt(i + 1);
-                var html = blockDocument(head, f.body, "right");
+                // Laid out on the side it prints on: a fit of two pages or more is a spread and always opens on a
+                // left page (the generator puts a notes page before it), so its measure opens left too (the
+                // throwaway first page is dropped in layoutCached, as the print block's). Until open-7 every fit
+                // opened right: a theme that composes page 1 by its side (Revista's photo band) measured another
+                // layout than it printed.
+                var html = blockDocument(head, f.body, f.fitPages >= 2 ? "left" : "right");
                 // Behind the pages on screen (a low-priority layout): measuring never holds the book up.
                 return layoutCached(html, /<script/i.test(f.body), local).then(function (out) {
                   if (build !== state.build) return;
