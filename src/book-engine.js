@@ -158,11 +158,183 @@
     );
   }
 
+  // ------------------------------------------------------- titles that fit
+
+  // A title a theme sizes by its length (covers, spine, section openers,
+  // title page) carries data-title-fit ("h": its box's height counts too). Its CSS
+  // size is the largest it prints at. When its text, or one word of it that
+  // cannot wrap, runs out of the element's box or out of its face's safe area
+  // (covers: 6.35 mm from the trim, 12.7 mm on a hard cover, 3.175 mm from a
+  // spine fold; interior pages: 10 mm), the size steps down 4 % at a time
+  // until it fits; at a fifth of it, words may break. data-title-fit-len="<mm>":
+  // the longest line may not pass that length either (a theme that sizes by
+  // an estimated length and has no box of that size). data-title-fit-group: the
+  // elements of one title (its lines) take the smallest scale of the group.
+  // It is measured on the laid-out text with the fonts loaded, in the hidden
+  // frame the theme scripts run in (after them), the same way in the browser
+  // and on the server's Chromium. A title that fits is not touched. The
+  // element then carries data-title-fitted (the scale) instead of data-title-fit, so it
+  // is never fitted twice.
+  var FIT_ATTR = /\sdata-title-fit(?=[\s=>])/;
+  var PX_MM = 96 / 25.4;
+  var FIT_STEP = 0.96;
+  var FIT_FLOOR = 0.2;
+
+  /** The safe area of the face a title is on, in client pixels (null when it is on none). */
+  function fitArea(el) {
+    var face = el.closest(".spread-front, .spread-back, .spread-spine, .page");
+    if (!face) return null;
+    var r = face.getBoundingClientRect();
+    var spread = face.closest(".spread");
+    var spine = face.classList.contains("spread-spine");
+    var cover = !!spread || face.classList.contains("page--cover") || face.classList.contains("page--back-cover");
+    var edge = (cover ? (spread && spread.classList.contains("cover-hard") ? 12.7 : 6.35) : 10) * PX_MM;
+    var across = spine ? 3.175 * PX_MM : edge;
+    return { x0: r.left + across, x1: r.right - across, y0: r.top + edge, y1: r.bottom - edge, spine: spine, cover: cover };
+  }
+
+  /** The box of the element's text as laid out (the union of its line boxes). */
+  function textRect(el) {
+    var range = el.ownerDocument.createRange();
+    range.selectNodeContents(el);
+    var rects = range.getClientRects();
+    var out = null;
+    for (var i = 0; i < rects.length; i++) {
+      var q = rects[i];
+      if (!(q.width > 0 && q.height > 0)) continue;
+      out = out
+        ? { left: Math.min(out.left, q.left), right: Math.max(out.right, q.right), top: Math.min(out.top, q.top), bottom: Math.max(out.bottom, q.bottom) }
+        : { left: q.left, right: q.right, top: q.top, bottom: q.bottom };
+    }
+    return out;
+  }
+
+  // vertical: the title is set in a vertical writing mode (its lines run down the page).
+  // A negative letter-spacing is taken off after the last glyph too, whose ink still
+  // reaches that far (the tail): the line's end is that much further than the browser counts.
+  function titleFits(el, area, withHeight, vertical, lenPx) {
+    var win = el.ownerDocument.defaultView;
+    var cs = win.getComputedStyle(el);
+    var tail = Math.max(0, -(parseFloat(cs.letterSpacing) || 0));
+    var t = textRect(el);
+    if (!t) return true;
+    var r = el.getBoundingClientRect();
+    var px = function (v) { return parseFloat(v) || 0; };
+    // A rotated element (a spine): its box in client pixels is not its own, so its scroll size tells instead.
+    var turned = Math.abs(r.width - el.offsetWidth) > 1 || Math.abs(r.height - el.offsetHeight) > 1;
+    if (turned) {
+      var w = vertical ? [el.scrollHeight, el.clientHeight] : [el.scrollWidth, el.clientWidth];
+      if (w[1] > 0 && w[0] > w[1] + 1) return false;
+    } else if (el.clientWidth > 0) {
+      var box = {
+        x0: r.left + px(cs.borderLeftWidth) + px(cs.paddingLeft),
+        x1: r.right - px(cs.borderRightWidth) - px(cs.paddingRight),
+        y0: r.top + px(cs.borderTopWidth) + px(cs.paddingTop),
+        y1: r.bottom - px(cs.borderBottomWidth) - px(cs.paddingBottom),
+      };
+      if (!vertical && (t.left < box.x0 - 0.5 || t.right > box.x1 + 0.5)) return false;
+      if (vertical && (t.top < box.y0 - 0.5 || t.bottom > box.y1 + 0.5)) return false;
+    }
+    if (withHeight) {
+      var h = vertical ? [el.scrollWidth, el.clientWidth] : [el.scrollHeight, el.clientHeight];
+      if (h[1] > 0 && h[0] > h[1] + 1) return false;
+    }
+    // Against its own box the tail is the theme's tight tracking; against the length and the safe area it counts.
+    if (vertical) t.bottom += tail;
+    else t.right += tail;
+    if (lenPx && (vertical ? t.bottom - t.top : t.right - t.left) > lenPx + 0.5) return false;
+    if (!area) return true;
+    var inX = t.left >= area.x0 - 0.5 && t.right <= area.x1 + 0.5;
+    var inY = t.top >= area.y0 - 0.5 && t.bottom <= area.y1 + 0.5;
+    // Along its lines; across them too on a cover (a title anchored at the foot grows up to the top),
+    // where the line boxes are a little taller than the ink. Interior pages: along the lines only.
+    if (area.spine || area.cover) return inX && inY;
+    return vertical ? inY : inX;
+  }
+
+  function fitTitle(el) {
+    var win = el.ownerDocument.defaultView;
+    var withHeight = /h/.test(el.getAttribute("data-title-fit") || "");
+    var vertical = /^vertical/.test(win.getComputedStyle(el).writingMode || "");
+    var lenPx = (parseFloat(el.getAttribute("data-title-fit-len")) || 0) * PX_MM;
+    var area = fitArea(el);
+    // Every element of the title keeps its proportion (a word set larger inside it too).
+    var nodes = [el].concat(Array.prototype.slice.call(el.querySelectorAll("*")));
+    var sizes = nodes.map(function (n) { return parseFloat(win.getComputedStyle(n).fontSize) || 0; });
+    var fit = {
+      el: el,
+      scale: 1,
+      apply: function (k) {
+        fit.scale = k;
+        nodes.forEach(function (n, i) { if (sizes[i]) n.style.fontSize = (sizes[i] * k).toFixed(2) + "px"; });
+      },
+    };
+    var fits = function () { return titleFits(el, area, withHeight, vertical, lenPx); };
+    // A theme that lets words break anywhere (overflow-wrap: break-word, inherited) would cut
+    // "Mammamia!" into "Mammami / a!" rather than overflow: words stay whole while the size
+    // steps down, and break only at the floor. A title whose words fit keeps its style as it was.
+    var style = el.getAttribute("style");
+    var ecs = win.getComputedStyle(el);
+    if (ecs.overflowWrap !== "normal" || (ecs.wordBreak !== "normal" && ecs.wordBreak !== "keep-all")) {
+      el.style.overflowWrap = "normal";
+      el.style.wordBreak = "normal";
+      if (fits()) {
+        if (style == null) el.removeAttribute("style");
+        else el.setAttribute("style", style);
+      }
+    }
+    if (!fits()) {
+      var k = 1;
+      while (k * FIT_STEP >= FIT_FLOOR) {
+        k *= FIT_STEP;
+        fit.apply(k);
+        if (fits()) break;
+      }
+      if (!fits()) el.style.overflowWrap = "anywhere";
+    }
+    return fit;
+  }
+
+  function fitDone(fit) {
+    fit.el.removeAttribute("data-title-fit");
+    fit.el.setAttribute("data-title-fitted", fit.scale.toFixed(3));
+  }
+
+  /** Fits every data-title-fit title of a document, once the fonts its titles use have loaded. */
+  function fitTitles(doc) {
+    var els = Array.prototype.slice.call(doc.querySelectorAll("[data-title-fit]"));
+    if (!els.length) return Promise.resolve();
+    var win = doc.defaultView;
+    var loads = [];
+    els.forEach(function (el) {
+      [el].concat(Array.prototype.slice.call(el.querySelectorAll("*"))).forEach(function (n) {
+        var cs = win.getComputedStyle(n);
+        if (doc.fonts && doc.fonts.load) loads.push(doc.fonts.load(cs.fontStyle + " " + cs.fontWeight + " 16px " + cs.fontFamily, n.textContent || "x").catch(function () {}));
+      });
+    });
+    return Promise.all(loads)
+      .then(function () { return doc.fonts ? doc.fonts.ready : null; })
+      .then(function () {
+        var fits = els.map(fitTitle);
+        var groups = {};
+        fits.forEach(function (f) {
+          var g = f.el.getAttribute("data-title-fit-group");
+          if (g) groups[g] = Math.min(groups[g] == null ? 1 : groups[g], f.scale);
+        });
+        fits.forEach(function (f) {
+          var g = f.el.getAttribute("data-title-fit-group");
+          if (g && groups[g] < f.scale) f.apply(groups[g]);
+          fitDone(f);
+        });
+      });
+  }
+
   // --------------------------------------------------- scripts (pre-pass)
 
   // Some themes measure text with a script before the page layout (EuroPDF
   // runs them in Chrome before Prince). They run here in a hidden frame,
   // with the fonts loaded, and the resulting DOM is what gets laid out.
+  // Titles with data-title-fit are fitted there too, after the scripts.
   // info.complete: the scripts said they were done (not cut by a wait).
   function runScripts(html, hostDoc, info) {
     return new Promise(function (resolve) {
@@ -198,8 +370,15 @@
               if (w.EuroPDF && typeof w.EuroPDF.readyToRender === "function") ready = !!w.EuroPDF.readyToRender();
             } catch (e) {}
             if (ready && info) info.complete = true;
-            if (ready || Date.now() - started > 45000) finish();
-            else setTimeout(poll, 20);
+            if (ready || Date.now() - started > 45000) {
+              var fitted;
+              try {
+                fitted = fitTitles(frame.contentDocument);
+              } catch (e) {
+                fitted = Promise.resolve();
+              }
+              fitted.then(finish, finish);
+            } else setTimeout(poll, 20);
           })();
         });
       };
@@ -497,9 +676,99 @@
 
   var shared = { paginator: null, cache: new BlockCache(1200), fontCss: {} };
 
+  // ------------------------------------------------- the browser's own cache
+
+  // Laid-out pages, recipe measures and theme script results kept in this
+  // browser's IndexedDB, by the same keys as the server's cache (they carry
+  // the engine version and the browser family): a book opened again here is
+  // laid out without asking the server. A person's browser only (never the
+  // server's print), and never trusted for printing. Each store is emptied
+  // when it grows past its limit (rare; everything in it can be laid out again).
+  var STORES = { pages: 6000, measure: 20000, prepass: 40, book: 40 };
+  var persist = (function () {
+    var dbp = null;
+    function open() {
+      if (dbp) return dbp;
+      dbp = new Promise(function (resolve) {
+        try {
+          if (!global.indexedDB) return resolve(null);
+          var req = global.indexedDB.open("cooknest-books-engine", 2);
+          req.onupgradeneeded = function () {
+            var db = req.result;
+            Object.keys(STORES).forEach(function (n) { if (!db.objectStoreNames.contains(n)) db.createObjectStore(n); });
+          };
+          req.onsuccess = function () { resolve(req.result); };
+          req.onerror = function () { resolve(null); };
+          req.onblocked = function () { resolve(null); };
+        } catch (e) {
+          resolve(null);
+        }
+      }).then(function (db) {
+        if (db) setTimeout(function () { prune(db); }, 5000);
+        return db;
+      });
+      return dbp;
+    }
+    function prune(db) {
+      Object.keys(STORES).forEach(function (name) {
+        try {
+          var tx = db.transaction(name, "readwrite");
+          var os = tx.objectStore(name);
+          var c = os.count();
+          c.onsuccess = function () { if (c.result > STORES[name]) os.clear(); };
+        } catch (e) {}
+      });
+    }
+    function getMany(name, keys) {
+      if (!keys.length) return Promise.resolve({});
+      return open().then(function (db) {
+        if (!db) return {};
+        return new Promise(function (resolve) {
+          var out = {};
+          try {
+            var tx = db.transaction(name, "readonly");
+            var os = tx.objectStore(name);
+            keys.forEach(function (k) {
+              var r = os.get(k);
+              r.onsuccess = function () { if (r.result != null) out[k] = r.result; };
+            });
+            tx.oncomplete = function () { resolve(out); };
+            tx.onerror = tx.onabort = function () { resolve(out); };
+          } catch (e) {
+            resolve(out);
+          }
+        });
+      }).catch(function () { return {}; });
+    }
+    function putMany(name, entries) {
+      var keys = Object.keys(entries);
+      if (!keys.length) return;
+      open().then(function (db) {
+        if (!db) return;
+        try {
+          var tx = db.transaction(name, "readwrite");
+          var os = tx.objectStore(name);
+          keys.forEach(function (k) { os.put(entries[k], k); });
+        } catch (e) {}
+      }).catch(function () {});
+    }
+    return { getMany: getMany, putMany: putMany };
+  })();
+
   function paginator(hostDoc) {
     if (!shared.paginator) shared.paginator = new Paginator(hostDoc);
     return shared.paginator;
+  }
+
+  // Laid-out pages draw right only with Vivliostyle's own style sheets in their document: its viewer adds them
+  // when it is made (vivliostyle-polyfill-css: the margins it discarded at a page or column top, boxes split across
+  // pages, text spacing, list markers; vivliostyle-viewport-css). A book whose every block came from a cache made
+  // no viewer, so those margins came back and its pages differed from the same book laid out fresh (Essencial's
+  // method 7 mm lower; card t_91ce7fc9). Every book the renderer puts together makes sure they are there.
+  function ensureViewerStyles(hostDoc) {
+    if (hostDoc.getElementById("vivliostyle-polyfill-css")) return;
+    if (!shared.paginator) paginator(hostDoc);
+    else if (shared.paginator.doc !== hostDoc) new Paginator(hostDoc);
   }
 
   // The theme's @font-face rules in the host document, so cloned pages
@@ -522,6 +791,10 @@
   function createBookRenderer(config) {
     var cfg = Object.assign({ options: {}, mode: "preview" }, config || {});
     var hostDoc = cfg.document || document;
+    // This browser's IndexedDB (above): never on the server, never for print.
+    var local = cfg.persist !== false && cfg.key !== "server" && cfg.mode !== "print";
+    function localGet(name, keys) { return local ? persist.getMany(name, keys) : Promise.resolve({}); }
+    function localPut(name, entries) { if (local) persist.putMany(name, entries); }
     var events = new Emitter();
     var state = {
       partial: null,
@@ -538,7 +811,32 @@
     };
 
     function url(path) {
-      return cfg.endpoint + path + (cfg.key ? (path.indexOf("?") >= 0 ? "&" : "?") + "k=" + encodeURIComponent(cfg.key) : "");
+      // P1: the key can be a function (the live frame gets its session after it starts).
+      var key = typeof cfg.key === "function" ? cfg.key() : cfg.key;
+      return cfg.endpoint + path + (key ? (path.indexOf("?") >= 0 ? "&" : "?") + "k=" + encodeURIComponent(key) : "");
+    }
+
+    // N17: a host in this page answers the engine's requests here, with the same code as the server
+    // (book-host.js): cfg.host is {serves(spec), post(path, body)} or a function that returns it (or null).
+    // A stored book, the server's print or a page without it asks the server as before.
+    function localHost() {
+      var h = typeof cfg.host === "function" ? cfg.host() : cfg.host;
+      return h && cfg.mode !== "print" && h.serves(state.spec) ? h : null;
+    }
+    // P4: cfg.localOnly (a visitor without an account): the server has nothing for it (it refuses: 401), so it is
+    // never asked; without a host that serves the book, or when the host fails, the request fails here and the caller
+    // tries again once the host has the book.
+    function post(path, body) {
+      var h = localHost();
+      if (!h) return cfg.localOnly ? Promise.reject(new Error("the book is not in this browser yet")) : postJson(url(path), body);
+      return Promise.resolve()
+        .then(function () { return h.post(path, JSON.parse(JSON.stringify(body))); })
+        .catch(function (e) {
+          if (cfg.localOnly) throw e;
+          // Never a broken book for a bug here: that one request goes to the server, as before N17.
+          console.warn("[book-engine] the local host failed, asking the server: " + String((e && e.message) || e));
+          return postJson(url(path), body);
+        });
     }
 
     function request() {
@@ -552,56 +850,80 @@
       };
     }
 
-    /** Measures the recipes the server has no measure for, fit by fit. */
-    function measure(missing, build) {
+    /**
+     * Measures the recipes the server has no measure for: every fit of each
+     * recipe comes in one answer (inline: the one /book sent with its
+     * "measure" status), and they are tried here in order, the first that
+     * holds the recipe being its measure. A recipe measured before in this
+     * browser is not laid out again. Resolves with the results (the next
+     * /book carries them to the server).
+     */
+    function measure(missing, build, inline) {
       var results = [];
-      var pending = missing.slice();
-      var fit = 0;
-      function round() {
-        if (!pending.length || build !== state.build) return Promise.resolve();
-        return postJson(url("/measure"), Object.assign(request(), { recipeIds: pending, fit: fit })).then(function (res) {
-          var head = { css: res.css, bodyClass: res.bodyClass, language: res.language };
-          var next = [];
+      var fresh = {};
+      var known = null;
+      function report() { events.emit("measure-progress", { measured: results.length, total: missing.length }); }
+      // One answer of documents: each recipe's fits tried in order; the ones whose fits ran out
+      // without the recipe fitting (and have more) are asked again from their next fit.
+      function round(res, n) {
+        if (build !== state.build) return Promise.resolve();
+        var head = { css: res.css, bodyClass: res.bodyClass, language: res.language };
+        var list = (res.docs || []).filter(function (d) { return d && Array.isArray(d.fits) && d.fits.length; });
+        var lookup = known ? Promise.resolve(known) : localGet("measure", list.map(function (d) { return d.hash; }));
+        return lookup.then(function (k) {
+          known = known || k;
+          var again = [];
+          var from = null;
           var chain = Promise.resolve();
-          res.docs.forEach(function (d) {
-            // Each recipe has its own fits (a layout the person chose for it): the server says when this was its last.
-            var last = typeof d.last === "boolean" ? d.last : res.last;
+          list.forEach(function (d) {
             chain = chain.then(function () {
               if (build !== state.build) return;
-              if (d.reject && !last) {
-                next.push(d.recipeId);
-                return;
+              var hit = known[d.hash];
+              if (hit && typeof hit.span === "number") {
+                results.push({ recipeId: d.recipeId, hash: d.hash, span: hit.span, fit: hit.fit, fill: hit.fill, overflow: !!hit.overflow });
+                return report();
               }
-              var html = blockDocument(head, d.body, "right");
-              return layoutCached(html, /<script/i.test(d.body)).then(function (out) {
-                var count = out.count;
-                // Text cut at the foot of a page: this fit does not fit.
-                if (out.overflow && out.overflow.length && !last) count = Math.max(count, d.fitPages + 1);
-                if (count <= d.fitPages || last) {
-                  results.push({
-                    recipeId: d.recipeId,
-                    hash: d.hash,
-                    span: Math.min(Math.max(count, 1), count > d.fitPages ? 4 : 2),
-                    fit: d.fit,
-                    fill: out.fill,
-                    overflow: count > d.fitPages,
-                  });
-                } else next.push(d.recipeId);
-                events.emit("measure-progress", { measured: results.length, total: missing.length });
-              });
+              function attempt(i) {
+                if (i >= d.fits.length) {
+                  again.push(d.recipeId);
+                  from = from == null ? d.next : Math.min(from, d.next);
+                  return;
+                }
+                var f = d.fits[i];
+                var last = f.last === true;
+                if (f.reject && !last) return attempt(i + 1);
+                var html = blockDocument(head, f.body, "right");
+                // Behind the pages on screen (a low-priority layout): measuring never holds the book up.
+                return layoutCached(html, /<script/i.test(f.body), local).then(function (out) {
+                  if (build !== state.build) return;
+                  var count = out.count;
+                  // Text cut at the foot of a page: this fit does not fit.
+                  if (out.overflow && out.overflow.length && !last) count = Math.max(count, f.fitPages + 1);
+                  if (count <= f.fitPages || last) {
+                    var r = { recipeId: d.recipeId, hash: d.hash, span: Math.min(Math.max(count, 1), count > f.fitPages ? 4 : 2), fit: f.fit, fill: out.fill, overflow: count > f.fitPages };
+                    results.push(r);
+                    fresh[d.hash] = { span: r.span, fit: r.fit, fill: r.fill, overflow: r.overflow };
+                    return report();
+                  }
+                  return attempt(i + 1);
+                });
+              }
+              return attempt(0);
             });
           });
           return chain.then(function () {
-            pending = next;
-            fit++;
-            return round();
+            if (!again.length || from == null || n > 20 || build !== state.build) return;
+            return post("/measure", Object.assign(request(), { recipeIds: again, all: true, from: from })).then(function (next) { return round(next, n + 1); });
           });
         });
       }
-      return round().then(function () {
-        if (build !== state.build) return;
-        return postJson(url("/measured"), Object.assign(request(), { results: results }));
-      });
+      var first = inline && Array.isArray(inline.docs) && inline.docs.length && inline.docs[0].fits ? Promise.resolve(inline) : post("/measure", Object.assign(request(), { recipeIds: missing, all: true }));
+      return first
+        .then(function (res) { return round(res, 0); })
+        .then(function () {
+          localPut("measure", fresh);
+          return results;
+        });
     }
 
     /** A document laid out, from the cache when its HTML was laid out before. */
@@ -609,21 +931,32 @@
       return ENGINE_VERSION + "-" + FAMILY + "-" + hash(html);
     }
 
-    function layoutCached(html, scripts) {
+    function layoutCached(html, scripts, low) {
       var key = cacheKey(html);
       var hit = shared.cache.get(key);
       if (hit) return Promise.resolve(Object.assign({ cached: true }, hit));
-      var prep = scripts ? runScripts(html, hostDoc) : Promise.resolve(html);
+      var prep = scripts || FIT_ATTR.test(html) ? runScripts(html, hostDoc) : Promise.resolve(html);
       return prep
-        .then(function (doc) { return paginator(hostDoc).layout(doc, cfg.background === true); })
+        .then(function (doc) { return paginator(hostDoc).layout(doc, low === true || cfg.background === true); })
         .then(function (out) {
           var pages = out.pages;
           var skipped = /class="oe-skip"/.test(html);
           if (skipped) pages = pages.slice(1);
           var over = (out.overflow || []).map(function (i) { return skipped ? i - 1 : i; }).filter(function (i) { return i >= 0; });
+          // The pages as their HTML gives them back, which is what every cache (this browser's, the server's)
+          // returns: Chrome writes style values out with 6 significant digits, so a live clone and the same page
+          // read back from its HTML could sit 1/64 px apart and a hairline land on another device pixel (Graella;
+          // card t_91ce7fc9). Laid out now or taken from a cache, a block draws the same.
+          var markup = pages.map(function (el) { return el.outerHTML; });
+          pages = pagesFromHtml(markup);
           var value = { pages: pages, count: pages.length, fill: out.fill, overflow: over, ms: out.ms, vivMs: out.vivMs, harvestMs: out.harvestMs };
           shared.cache.set(key, value);
           fresh[key] = value;
+          if (local) {
+            var entry = {};
+            entry[key] = { fill: value.fill, overflow: over, pages: markup };
+            localPut("pages", entry);
+          }
           return Object.assign({ cached: false }, value);
         });
     }
@@ -635,47 +968,85 @@
     // Pages laid out in this page since the last upload to the server's cache.
     var fresh = {};
 
+    /** Page elements from their HTML (a cache's copy of laid-out pages). */
+    function pagesFromHtml(list) {
+      var tpl = hostDoc.createElement("template");
+      tpl.innerHTML = list.join("");
+      return Array.prototype.slice.call(tpl.content.children);
+    }
+
     /** Pages the server already has (laid out before, here or in another browser of the same family). */
     function fetchCached(keys) {
+      function take(found) {
+        var n = 0;
+        Object.keys(found || {}).forEach(function (k) {
+          if (!found[k] || !Array.isArray(found[k].pages)) return;
+          var pages = pagesFromHtml(found[k].pages);
+          shared.cache.set(k, { pages: pages, count: pages.length, fill: found[k].fill, overflow: found[k].overflow || [], ms: 0 });
+          n++;
+        });
+        return n;
+      }
       var missing = keys.filter(function (k) { return !shared.cache.map.has(k); });
-      if (!missing.length || cfg.serverCache === false) return Promise.resolve(0);
-      return postJson(url("/pages-get"), { keys: missing })
-        .then(function (res) {
-          var n = 0;
-          Object.keys(res.found || {}).forEach(function (k) {
-            var tpl = hostDoc.createElement("template");
-            tpl.innerHTML = res.found[k].pages.join("");
-            var pages = Array.prototype.slice.call(tpl.content.children);
-            shared.cache.set(k, { pages: pages, count: pages.length, fill: res.found[k].fill, overflow: res.found[k].overflow || [], ms: 0 });
-            n++;
-          });
-          return n;
-        })
-        .catch(function () { return 0; });
+      if (!missing.length) return Promise.resolve(0);
+      // This browser's cache first; the server's for what it does not have.
+      return localGet("pages", missing).then(function (mine) {
+        var n = take(mine);
+        stats0.fromLocal += n;
+        var rest = missing.filter(function (k) { return !mine[k]; });
+        // A person's browser never waits for the server's page cache (N15): browsers no longer upload
+        // their pages, so what this one does not have is new and the server has not got it either.
+        if (!rest.length || cfg.serverCache === false || local) return n;
+        return post("/pages-get", { keys: rest })
+          .then(function (res) {
+            var found = res.found || {};
+            localPut("pages", found);
+            return n + take(found);
+          })
+          .catch(function () { return n; });
+      });
     }
+    // Pages taken from this browser's cache in the current layout (timings).
+    var stats0 = { fromLocal: 0 };
 
     /** A theme scripts' result over a whole book, from the server (null when it has none). */
     function fetchPrepass(key) {
-      if (cfg.serverCache === false) return Promise.resolve(null);
-      return postJson(url("/prepass-get"), { key: key })
-        .then(function (res) { return res && res.found && typeof res.found === "object" ? res.found : null; })
-        .catch(function () { return null; });
+      return localGet("prepass", [key]).then(function (mine) {
+        if (mine[key] && typeof mine[key] === "object") return mine[key];
+        if (cfg.serverCache === false || local) return null;
+        return post("/prepass-get", { key: key })
+          .then(function (res) {
+            var found = res && res.found && typeof res.found === "object" ? res.found : null;
+            if (found) {
+              var e = {};
+              e[key] = found;
+              localPut("prepass", e);
+            }
+            return found;
+          })
+          .catch(function () { return null; });
+      });
     }
 
     function putPrepass(key, byBlock) {
-      if (cfg.serverCache === false) return;
-      postJson(url("/prepass-put"), { key: key, blocks: byBlock }).catch(function () {});
+      var e = {};
+      e[key] = byBlock;
+      localPut("prepass", e);
+      if (cfg.serverCache === false || local) return;
+      post("/prepass-put", { key: key, blocks: byBlock }).catch(function () {});
     }
 
     function uploadFresh() {
       var keys = Object.keys(fresh);
-      if (!keys.length || cfg.serverCache === false) return Promise.resolve();
+      // A person's browser keeps its pages itself (IndexedDB): uploading them loaded the server for little (N15).
+      if (local) fresh = {};
+      if (!keys.length || cfg.serverCache === false || local) return Promise.resolve();
       var body = {};
       keys.forEach(function (k) {
         body[k] = { fill: fresh[k].fill, overflow: fresh[k].overflow || [], pages: fresh[k].pages.map(function (el) { return el.outerHTML; }) };
       });
       fresh = {};
-      return postJson(url("/pages-put"), { entries: body }).catch(function () {});
+      return post("/pages-put", { entries: body }).catch(function () {});
     }
     // A recipe as a theme script whose scope is "fixed" sees it: its page
     // sections, empty but for the elements the script reads (scope.keep).
@@ -697,6 +1068,8 @@
 
     // Recipes as the theme scripts last left them, by their own HTML.
     var processed = new BlockCache(3000);
+    // Blocks prepared to lay out (makeBook, N18).
+    var prepared = new BlockCache(1500);
 
     function prepassBook(head, blocks, scope, stats) {
       var t0 = now();
@@ -799,10 +1172,45 @@
       });
     }
 
-    function makeBook(build, res) {
+    // The blocks around where the reader is (N18), by index: a recipe's block (and the ones beside it), or
+    // the blocks holding that page by their expected spans. Empty when the reader is at the start.
+    function focusBlocks(blocks) {
+      var f = typeof cfg.focus === "function" ? cfg.focus() : null;
+      if (!f) return [];
+      var at = -1;
+      if (f.recipeId) for (var i = 0; i < blocks.length && at < 0; i++) if (blocks[i].recipeId === f.recipeId) at = i;
+      if (at < 0 && typeof f.page === "number" && f.page > 2) {
+        var p = 0;
+        for (var j = 0; j < blocks.length; j++) {
+          p += blocks[j].pages || 1;
+          if (p > f.page) { at = j; break; }
+        }
+      }
+      if (at < 2) return [];
+      var out = [];
+      for (var k = at - 1; k <= at + 2; k++) if (k >= 0 && k < blocks.length) out.push(k);
+      return out;
+    }
+    function pendingOf(b, like) {
+      var pages = [];
+      for (var i = 0; i < (b.pages || 1); i++) {
+        var el = hostDoc.createElement("div");
+        el.className = "oe-pending";
+        el.style.cssText = "position:relative;width:" + (like ? like.style.width : "816px") + ";height:" + (like ? like.style.height : "816px") + ";background:#f3efe9";
+        pages.push(el);
+      }
+      return { block: b, out: { pages: pages, count: pages.length }, sentinel: SENTINEL, key: "pending-" + b.index + "-" + hash(b.html), pending: true };
+    }
+
+    // ctl: {cancelled} when this layout may be dropped for a newer answer of the same build (build() below).
+    function makeBook(build, res, ctl) {
+      // N19: the measured layout (or the same one this browser laid out before), not an estimate: its pages say so.
+      var definitive = !ctl || !!ctl.early;
+      function gone() { return build !== state.build || !!(ctl && ctl.cancelled); }
       var t0 = now();
       var head = { css: openCss(res.css), bodyClass: res.bodyClass, language: res.language };
       ensureFonts(hostDoc, head.css);
+      ensureViewerStyles(hostDoc);
       var format = folioFormat(res.css);
       var forms = titleForms(res.bookTitle || "");
       var blocks = res.blocks.map(function (b, i) {
@@ -818,6 +1226,7 @@
         return block;
       });
       var stats = { laidOut: 0, cached: 0, ms: 0, firstPageMs: null };
+      stats0.fromLocal = 0;
       // The page number of each block's first page, from the expected spans;
       // corrected once the real pages are known.
       var includeCovers = res.mode !== "print";
@@ -828,7 +1237,13 @@
       // dedication: a book without sections prints its contents on page 1 (with the title and the dedication).
       var indexTypes = { index: 1, section_index: 1, section_cover: 1, dedication: 1 };
       var linked = function (b) { return indexTypes[b.type] && /href="#/.test(b.html); };
-      var order = blocks.filter(function (b) { return !linked(b); }).concat(blocks.filter(linked));
+      // In book order (N15): the contents are laid out in their place with the page numbers expected so far
+      // (the spans the server measured), so the book shows from its first page on as it grows; once every
+      // block is laid out they are checked against the real numbers and laid out again only if one changed.
+      // N18: the blocks where the reader is (cfg.focus: {recipeId} or {page}) first, then the rest in book
+      // order; the rest of the book shows as pending pages until it is laid out (state.partial below).
+      var focus = focusBlocks(blocks);
+      var order = focus.length ? focus.map(function (i) { return blocks[i]; }).concat(blocks.filter(function (b) { return focus.indexOf(b.index) < 0; })) : blocks;
       // Theme scripts look at the whole book (a run of pages to write in, the
       // section a page falls in): they run once over every block, as EuroPDF
       // runs them over the whole document, and the result is split again.
@@ -837,7 +1252,7 @@
       // cover shows soon), the rest in one request while those are laid out.
       var rest = null;
       chain = chain.then(function () {
-        var keys = blocks.filter(function (b) { return !linked(b); }).map(function (b) { return cacheKey(docOf(b, b.html)); });
+        var keys = blocks.filter(function (b) { return !linked(b); }).map(function (b) { return preparedOf(b, b.html).key; });
         return fetchCached(keys.slice(0, 3)).then(function (n) {
           stats.fromServer = n;
           rest = fetchCached(keys.slice(3)).then(function (m) { stats.fromServer += m; });
@@ -850,33 +1265,57 @@
         // section's photo to its opener) reach the fixed pages too.
         return blockDocument(head, html, b.side, b.type === "recipe" ? "" : bookStyles());
       }
-      order.forEach(function (b) {
-        chain = chain.then(function () {
-          if (build !== state.build) return;
-          var html = b.html;
-          if (linked(b)) html = fillIndexNumbers(html, anchorPages(), format);
-          var doc = docOf(b, html);
-          var go = linked(b) ? fetchCached([cacheKey(doc)]) : b.index < 3 || !rest ? Promise.resolve() : rest;
-          return go.then(function () { return layoutCached(doc, false); }).then(function (out) {
-            if (build !== state.build) return;
-            if (out.cached) stats.cached++;
-            else {
-              stats.laidOut++;
-              stats.vivMs = (stats.vivMs || 0) + (out.vivMs || 0);
-              stats.harvestMs = (stats.harvestMs || 0) + (out.harvestMs || 0);
-            }
-            results[b.index] = { block: b, out: out, sentinel: SENTINEL, key: cacheKey(doc) };
-            if (out.overflow && out.overflow.length) {
-              stats.overflow = (stats.overflow || []).concat([{ block: b.index, type: b.type, recipeId: b.recipeId || null, pages: out.overflow }]);
-              console.warn("[book-engine] block " + b.index + " (" + b.type + ") has text below the page area on page(s) " + out.overflow.join(", "));
-            }
-            if (out.count !== b.pages) {
-              console.warn("[book-engine] block " + b.index + " (" + b.type + ") expected " + b.pages + " pages, laid out " + out.count);
-            }
-            if (stats.firstPageMs == null && b.index === 0) stats.firstPageMs = Math.round(now() - t0);
-            events.emit("page-ready", { block: b.index, type: b.type, recipeId: b.recipeId || null, pages: out.count, cached: out.cached });
-          });
+      // N18: a block's document and its key, made once per (styles, side, the book's styles for a fixed
+      // page, HTML) for every build of this renderer: an edit prepares only the blocks it changed.
+      var cssId = null;
+      var extraId = null;
+      function preparedOf(b, html) {
+        if (cssId == null) cssId = hash(head.css) + ":" + hash(res.bodyClass || "");
+        var extra = b.type === "recipe" ? "" : extraId || (extraId = hash(bookStyles()));
+        var k = cssId + "|" + b.side + "|" + extra + "|" + html;
+        var hit = prepared.get(k);
+        if (hit) return hit;
+        var doc = docOf(b, html);
+        var out = { doc: doc, key: cacheKey(doc) };
+        prepared.set(k, out);
+        return out;
+      }
+      function layBlock(b, again) {
+        if (gone()) return;
+        var html = b.html;
+        if (linked(b)) html = fillIndexNumbers(html, anchorPages(), format);
+        var ready = preparedOf(b, html);
+        var doc = ready.doc;
+        var key = ready.key;
+        if (again && results[b.index] && results[b.index].key === key) return;
+        var go = linked(b) ? fetchCached([key]) : b.index < 3 || !rest ? Promise.resolve() : rest;
+        return go.then(function () { return layoutCached(doc, false); }).then(function (out) {
+          if (gone()) return;
+          if (out.cached) stats.cached++;
+          else {
+            stats.laidOut++;
+            stats.vivMs = (stats.vivMs || 0) + (out.vivMs || 0);
+            stats.harvestMs = (stats.harvestMs || 0) + (out.harvestMs || 0);
+          }
+          if (again) stats.contentsAgain = (stats.contentsAgain || 0) + 1;
+          results[b.index] = { block: b, out: out, sentinel: SENTINEL, key: key };
+          if (out.overflow && out.overflow.length) {
+            stats.overflow = (stats.overflow || []).concat([{ block: b.index, type: b.type, recipeId: b.recipeId || null, pages: out.overflow }]);
+            console.warn("[book-engine] block " + b.index + " (" + b.type + ") has text below the page area on page(s) " + out.overflow.join(", "));
+          }
+          if (out.count !== b.pages) {
+            console.warn("[book-engine] block " + b.index + " (" + b.type + ") expected " + b.pages + " pages, laid out " + out.count);
+          }
+          if (stats.firstPageMs == null && b.index === 0) stats.firstPageMs = Math.round(now() - t0);
+          events.emit("page-ready", { block: b.index, type: b.type, recipeId: b.recipeId || null, pages: out.count, cached: out.cached });
         });
+      }
+      order.forEach(function (b) {
+        chain = chain.then(function () { return layBlock(b, false); });
+      });
+      // The contents again with the real page numbers (a cache hit when nothing moved).
+      blocks.filter(linked).forEach(function (b) {
+        chain = chain.then(function () { return layBlock(b, true); });
       });
 
       var stylesMemo = null;
@@ -912,7 +1351,10 @@
       state.partial = function () {
         var prefix = [];
         for (var i = 0; i < results.length && results[i]; i++) prefix.push(results[i]);
-        return join(prefix);
+        // The reader's blocks laid out before those in front of them: the whole book, pending pages in the gaps.
+        if (!focus.length || prefix.length >= blocks.length || !focus.every(function (k) { return results[k]; })) return join(prefix);
+        var like = results[focus[0]].out.pages[0];
+        return join(blocks.map(function (b) { return results[b.index] || pendingOf(b, like); }));
       };
 
       function join(list) {
@@ -934,6 +1376,10 @@
               block: r.block.index,
               type: r.block.type,
               recipeId: r.block.recipeId || null,
+              // P2b: a book laid out while its later recipes are still measured: its pages up to the reader's are
+              // the definitive ones already (every recipe before them measured; contents left out, they list later pages).
+              final: (definitive || (ctl && ctl.exactThrough != null && r.block.index <= ctl.exactThrough && !linked(r.block))) && !r.pending,
+              pending: !!r.pending,
               key: r.key + ":" + j + (r.block.titled ? ":" + hash(res.bookTitle) : ""),
               element: el,
             });
@@ -943,13 +1389,37 @@
       }
 
       return chain.then(function () {
-        if (build !== state.build) return null;
+        if (gone()) return null;
         uploadFresh();
         state.partial = null;
         var pages = join(results);
         stats.ms = Math.round(now() - t0);
+        stats.fromLocal = stats0.fromLocal;
         return { pages: pages, stats: stats, head: head };
       });
+    }
+
+    // What a /book answer lays out: the same blocks, styles and title lay out the same pages.
+    function fingerprint(res) {
+      return hash(JSON.stringify([res.css, res.bodyClass, res.blocks, res.bookTitle, res.scripts, res.mode]));
+    }
+
+    /**
+     * P2b: the recipes to measure before the reader's spread can be definitive (those in front of it and its own,
+     * in book order) and the rest; null when the reader is at the end anyway (nothing to gain).
+     */
+    function readerFirst(missing) {
+      var d = (state.spec && state.spec.draft) || {};
+      var order = d.hasSections ? (d.sections || []).reduce(function (a, s) { return a.concat(s.recipes || []); }, []) : (d.recipes || []).slice();
+      if (!order.length) return null;
+      var f = typeof cfg.focus === "function" ? cfg.focus() : null;
+      var at = f && f.recipeId ? order.indexOf(f.recipeId) : -1;
+      // The reader's recipe and the one after it (the other page of a spread).
+      var known = order.slice(0, at + 2);
+      var head = missing.filter(function (id) { return known.indexOf(id) >= 0; });
+      var rest = missing.filter(function (id) { return known.indexOf(id) < 0; });
+      if (!rest.length) return null;
+      return { head: head, rest: rest, known: known };
     }
 
     function build() {
@@ -957,28 +1427,178 @@
       var t0 = now();
       var timings = { started: Date.now() };
       events.emit("build-start", { build: my });
-      var run = postJson(url("/book"), request())
-        .then(function (res) {
-          if (my !== state.build) return null;
-          if (res.status === "measure") {
-            timings.measureMissing = res.missing.length;
-            var tm = now();
-            return measure(res.missing, my).then(function () {
-              timings.measureMs = Math.round(now() - tm);
-              if (my !== state.build) return null;
-              return postJson(url("/book"), request());
+      // The server's answer, measuring first what it has no measure for.
+      // A burst of changes (recipes added one after the other): the server is asked once they pause, not
+      // for each one (the answers it would have given are dropped anyway, and they load it).
+      // (A change within 1 s of the last one is a burst: asked 450 ms after the last change, once.)
+      // The same request already on its way (an edit and then its own save) is not asked again.
+      var body = request();
+      var bodyKey = JSON.stringify(body);
+      var same = state.asking && state.asking.key === bodyKey ? state.asking.promise : null;
+      var burst = !same && local && now() - (state.lastBuildAt || -1e9) < 1000;
+      state.lastBuildAt = now();
+      // Answered here (N17), a burst waits much less: nothing loads a server.
+      var asked = burst ? new Promise(function (r) { setTimeout(r, localHost() ? 120 : 450); }) : Promise.resolve();
+      var fresh = (same || asked.then(function () {
+        if (my !== state.build) return null;
+        var p = post("/book", body);
+        state.asking = { key: bodyKey, promise: p };
+        p.then(function () { if (state.asking && state.asking.promise === p) state.asking = null; }, function () { if (state.asking && state.asking.promise === p) state.asking = null; });
+        return p;
+      })).then(function (res) {
+        if (!res || my !== state.build) return null;
+        if (res.status !== "measure") return res;
+        timings.measureMissing = res.missing.length;
+        var tm = now();
+        // Recipes to measure (a new book, a list added at once, one recipe added): the book with them at
+        // their natural length is laid out meanwhile, so the new pages show in a second or two (N15); since
+        // N16 also for a single recipe, which used to wait for its measure and a second /book.
+        // (A request of its own, in parallel with measuring: inside the first answer it held the measures up.)
+        // N19: laid out here, one or two new recipes are measured at once (their provisional pages are already on
+        // screen): an estimated book first cost WebKit 6 s before the measure, and the definitive pages came later.
+        var few = localHost() && res.missing.length <= 2;
+        // P2b: many to measure (a new value of an option that moves text, a new design): the recipes up to where the
+        // reader is first, the book laid out with them (its pages there definitive), then the rest.
+        var split = local && localHost() && !few && cfg.estimateFirst !== false ? readerFirst(res.missing) : null;
+        if (split) return headFirst(res, split, tm);
+        var shown = local && !few && res.missing.length >= 1 && cfg.estimateFirst !== false ? estimate(res.estimate) : null;
+        // Laid out here (N17), the estimate answers at once: measuring waits until it is on screen (15 s at
+        // most), so the new pages do not queue behind the measures' layouts.
+        var first = shown && localHost() ? Promise.race([shown, new Promise(function (r) { setTimeout(r, 15000); })]) : Promise.resolve();
+        // The measures go to the server with the next /book (one request, not two).
+        var round = function (r, n) {
+          if (!r || my !== state.build || r.status !== "measure" || n > 2) return r;
+          return measure(r.missing, my, r.measure).then(function (results) {
+            if (my !== state.build) return null;
+            return post("/book", Object.assign(request(), { measured: results }));
+          }).then(function (next) { return round(next, n + 1); });
+        };
+        return first.then(function () { return round(res, 0); }).then(function (r) {
+          timings.measureMs = Math.round(now() - tm);
+          return r;
+        });
+      });
+      function headFirst(res, split, tm) {
+        var docsOf = function (ids) { return res.measure && Array.isArray(res.measure.docs) ? Object.assign({}, res.measure, { docs: res.measure.docs.filter(function (d) { return ids.indexOf(d.recipeId) >= 0; }) }) : null; };
+        var done = [];
+        return (split.head.length ? measure(split.head, my, docsOf(split.head)) : Promise.resolve([]))
+          .then(function (results) {
+            if (my !== state.build) return null;
+            done = results || [];
+            timings.headMeasureMs = Math.round(now() - tm);
+            return post("/book", Object.assign(request(), { measured: done, estimate: true }));
+          })
+          .then(function (e) {
+            if (!e || my !== state.build || e.status !== "ready") return;
+            var through = -1;
+            e.blocks.forEach(function (b, i) { if (b.type === "recipe" && split.known.indexOf(b.recipeId) >= 0) through = i; });
+            if (through < 0) e.blocks.forEach(function (b, i) { if (through < 0 && b.type === "recipe") through = i - 1; });
+            est = { cancelled: false, exactThrough: through };
+            var mine = est;
+            events.emit("estimate-start", { build: my });
+            return makeBook(my, e, mine).then(function (b) {
+              if (!b || mine.cancelled || my !== state.build) return;
+              timings.headMs = Math.round(now() - tm);
+              events.emit("estimate-ready", { build: my, pages: b.pages });
             });
-          }
-          return res;
-        })
-        .then(function (res) {
-          if (!res || my !== state.build) return null;
-          if (res.status !== "ready") throw new Error("the server could not lay out the book: " + (res.error || res.status));
-          state.summary = res.summary;
-          state.content = res.content || null;
-          state.blocks = res.blocks;
-          timings.serverMs = Math.round(now() - t0);
-          return makeBook(my, res);
+          })
+          .then(function () {
+            if (my !== state.build) return null;
+            return split.rest.length ? measure(split.rest, my, docsOf(split.rest)) : [];
+          })
+          .then(function (rest) {
+            if (my !== state.build || rest == null) return null;
+            timings.measureMs = Math.round(now() - tm);
+            return post("/book", Object.assign(request(), { measured: done.concat(rest) }));
+          })
+          .then(function (next) {
+            if (!next || my !== state.build || next.status !== "measure") return next;
+            // What is still missing (a fit asked again): as before.
+            return measure(next.missing, my, next.measure).then(function (r) { return post("/book", Object.assign(request(), { measured: r })); });
+          });
+      }
+      // Handled below (lay, or the early layout's fallback): never an unhandled rejection meanwhile.
+      fresh.catch(function () {});
+      var est = null;
+      function estimate(inline) {
+        est = { cancelled: false };
+        var mine = est;
+        events.emit("estimate-start", { build: my });
+        return (inline && inline.status === "ready" ? Promise.resolve(inline) : post("/book", Object.assign(request(), { estimate: true })))
+          .then(function (e) {
+            if (mine.cancelled || my !== state.build || !e || e.status !== "ready") return;
+            timings.estimateServerMs = Math.round(now() - t0);
+            return makeBook(my, e, mine).then(function (b) {
+              if (!b || mine.cancelled || my !== state.build) return;
+              timings.estimateMs = Math.round(now() - t0);
+              // N18: the whole estimated book, for a viewer that shows it until the measured one is laid out.
+              events.emit("estimate-ready", { build: my, pages: b.pages });
+            });
+          })
+          .catch(function () {});
+      }
+      function adopt(res) {
+        state.summary = res.summary;
+        state.content = res.content || null;
+        state.blocks = res.blocks;
+      }
+      // The last answer for this same request in this browser (N15): laid out at once, while the
+      // server answers; when the server's answer lays out the same, that layout is the book.
+      var bookKey = local ? "b-" + ENGINE_VERSION + "-" + hash(JSON.stringify(request())) : null;
+      function keep(res) {
+        if (!bookKey) return;
+        var e = {};
+        e[bookKey] = res;
+        localPut("book", e);
+      }
+      function lay(res) {
+        if (est) est.cancelled = true;
+        if (!res || my !== state.build) return null;
+        if (res.status !== "ready") throw new Error("the server could not lay out the book: " + (res.error || res.status));
+        adopt(res);
+        keep(res);
+        timings.serverMs = Math.round(now() - t0);
+        return makeBook(my, res, null);
+      }
+      var early = bookKey ? localGet("book", [bookKey]).then(function (f) { return f[bookKey] || null; }) : Promise.resolve(null);
+      var run = early
+        .then(function (cached) {
+          if (!cached || cached.status !== "ready" || my !== state.build) return fresh.then(lay);
+          timings.fromLocal = true;
+          // early: the book this browser laid out last time for this same request (definitive pages, N19).
+          var ctl = { cancelled: false, early: true };
+          adopt(cached);
+          var first = makeBook(my, cached, ctl);
+          // On screen at once (live-viewer.js "early-ready"); the server's answer below only confirms it.
+          first.then(function (b) {
+            if (!b || ctl.cancelled || my !== state.build) return;
+            state.pages = b.pages;
+            state.head = b.head;
+            events.emit("early-ready", { pages: b.pages.length });
+          });
+          return fresh.then(
+            function (res) {
+              if (!res || my !== state.build) {
+                ctl.cancelled = true;
+                return null;
+              }
+              timings.serverMs = Math.round(now() - t0);
+              if (res.status === "ready" && fingerprint(res) === fingerprint(cached)) {
+                adopt(res);
+                keep(res);
+                return first;
+              }
+              // Something changed on the server (a recipe edited elsewhere): laid out again with its answer.
+              ctl.cancelled = true;
+              timings.stale = true;
+              return lay(res);
+            },
+            function (e) {
+              // The server did not answer: the book as this browser last saw it.
+              timings.offline = String((e && e.message) || e);
+              return first;
+            }
+          );
         })
         .then(function (book) {
           if (!book || my !== state.build) return null;
@@ -1042,10 +1662,12 @@
         state.spec = spec;
         var my = ++state.build;
         var limit = (opts && opts.limit) || 0;
-        return postJson(url("/book"), request()).then(function (res) {
+        return post("/book", request()).then(function (res) {
           if (res.status !== "measure") return { measured: 0, missing: 0 };
           var some = limit > 0 ? res.missing.slice(0, limit) : res.missing;
-          return measure(some, my).then(function () { return { measured: some.length, missing: res.missing.length }; });
+          return measure(some, my, limit > 0 ? null : res.measure)
+            .then(function (results) { return post("/measured", Object.assign(request(), { results: results })); })
+            .then(function () { return { measured: some.length, missing: res.missing.length }; });
         });
       },
       ready: function () { return state.busy || Promise.resolve(null); },
@@ -1098,7 +1720,7 @@
   /** Lays out one whole document (a cover spread) and returns its pages. */
   function layoutDocument(html, opts) {
     var hostDoc = (opts && opts.document) || document;
-    var scripts = /<script/i.test(html);
+    var scripts = /<script/i.test(html) || FIT_ATTR.test(html);
     var prep = scripts ? runScripts(html, hostDoc) : Promise.resolve(html);
     return prep.then(function (doc) {
       var css = (doc.match(/<style[^>]*>([\s\S]*?)<\/style>/i) || [])[1] || "";
@@ -1113,6 +1735,6 @@
     layoutDocument: layoutDocument,
     _internal: {
       forget: function (pred) { Array.from(shared.cache.map.keys()).forEach(function (k) { if (pred(k)) shared.cache.map.delete(k); }); },
-      hash: hash, openCss: openCss, blockDocument: blockDocument, writeFolios: writeFolios, fillIndexNumbers: fillIndexNumbers },
+      hash: hash, openCss: openCss, fitTitles: fitTitles, titleFits: titleFits, fitArea: fitArea, textRect: textRect, blockDocument: blockDocument, writeFolios: writeFolios, fillIndexNumbers: fillIndexNumbers },
   };
 })(typeof window !== "undefined" ? window : this);

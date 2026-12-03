@@ -13,10 +13,10 @@ The page layout engine used by [CookNest Books](https://cooknest.app/books) to l
 
 Applied at build time by `build.js` (`PATCHES`) to `@vivliostyle/core/lib/vivliostyle.js`:
 
-1. Scheduler time slice `slice = 25` changed to `slice = 250`.
+1. Scheduler time slice `slice = 25` changed to `slice = 100`.
 2. Scheduler yields `.sleep(100)` changed to `.sleep(4)` (5 occurrences).
 
-No features were added or removed. The change makes long books lay out in about half the time.
+No features were added or removed. The change makes long books lay out in about half the time while an editor on the same page stays responsive.
 
 Vivliostyle Core is implemented based on Peter Sorotokin's EPUB Adaptive Layout implementation, which is licensed under Apache License, Version 2.0.
 

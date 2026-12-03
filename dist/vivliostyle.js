@@ -1,4 +1,4 @@
-/* Vivliostyle Core 2.45.2, AGPL-3.0 (https://github.com/vivliostyle/vivliostyle.js). Changed: scheduler slice 25 to 250 ms, polls 100 to 4 ms (build.js). */
+/* Vivliostyle Core 2.45.2, AGPL-3.0 (https://github.com/vivliostyle/vivliostyle.js). Changed: scheduler slice 25 to 100 ms, polls 100 to 4 ms (build.js). Source of this build: https://github.com/encinascarles/cooknest-books-engine */
 (() => {
   var __getOwnPropNames = Object.getOwnPropertyNames;
   var __commonJS = (cb, mod) => function __require() {
@@ -4388,7 +4388,7 @@
         }
         timer;
         timeout = 1;
-        slice = 250;
+        slice = 100;
         sliceOverTime = 0;
         queue;
         wakeupTime = null;
